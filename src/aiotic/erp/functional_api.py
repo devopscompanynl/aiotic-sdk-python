@@ -2,13 +2,16 @@
 
 Copy this file, rename the class, and replace the three ``_map_*`` methods and the two HTTP calls
 with your ERP's endpoints. Keep the contract: return :class:`ErpCreateResult`, raise
-:class:`ErpRejected` for business refusals (the text goes back to the operator), let other
-exceptions propagate (they become a generic failure and AIOTIC rolls the status back).
+:class:`ErpRejected` for business refusals (the text goes back to the operator), raise
+:class:`ErpHasOrder` when the order is there but its number is not, and let other exceptions
+propagate (the outcome is then unknown, and the operator is told to check the ERP).
 
 **Required ERP capability.** The external reference (``externalReference`` below) must be unique in
 the ERP: a second create with the same value has to fail, which this template expects as HTTP 409.
 The adapter then looks the order up and returns it with ``created=False``, so two deliveries of the
-same ``request_id`` — even to different service instances — end in one sales order. If your ERP does
+same ``request_id`` — even to different service instances — end in one sales order. An ERP can use 409
+for other conflicts too. Put the exact error codes of yours in the four sets below: a conflict that is in
+none of them is answered as unknown, never as booked or refused. If your ERP does
 not enforce that uniqueness, add it (a unique index or a duplicate check inside one transaction)
 before relying on this adapter; nothing on the client side can replace it.
 """
@@ -20,11 +23,20 @@ from typing import Any
 import httpx
 
 from ..models import ErpPurchaseOrder
-from .ports import ErpCreateResult, ErpRejected
+from .ports import ErpCreateResult, ErpHasOrder, ErpRejected, usable_order_number
 
 
 class FunctionalApiAdapter:
-    """Example: a REST ERP with ``GET /salesOrders?externalRef=`` and ``POST /salesOrders``."""
+    """Example: a REST ERP with ``GET /salesOrders?externalReference=`` and ``POST /salesOrders``, whose errors read
+    ``{"error": {"code": "…", "message": "…"}}``."""
+
+    # What a 409 of your ERP means. Compared as a whole, never as part of a text: "duplicate" is also in the message
+    # about a duplicate line, and an answer can repeat the external reference without being about it.
+    DUPLICATE_REFERENCE_CODES: frozenset[str] = frozenset({"DUPLICATE_EXTERNAL_REFERENCE"})
+    REFUSAL_CODES: frozenset[str] = frozenset({"CREDIT_LIMIT", "CUSTOMER_BLOCKED", "DUPLICATE_LINE"})
+    # Only for an ERP that gives no code: complete messages, in lower case.
+    DUPLICATE_REFERENCE_MESSAGES: frozenset[str] = frozenset({"duplicate external reference"})
+    REFUSAL_MESSAGES: frozenset[str] = frozenset({"credit limit exceeded"})
 
     def __init__(self, base_url: str, token: str, *, timeout: float = 20.0, client: httpx.Client | None = None):
         self._http = client or httpx.Client(base_url=base_url.rstrip("/"), timeout=timeout, headers={"Authorization": f"Bearer {token}"})
@@ -54,29 +66,69 @@ class FunctionalApiAdapter:
     def find_order_by_request_id(self, request_id: str) -> ErpCreateResult | None:
         r = self._http.get("/salesOrders", params={"externalReference": request_id})
         r.raise_for_status()
-        rows = r.json().get("value", []) if isinstance(r.json(), dict) else r.json()
-        if rows:
-            return ErpCreateResult(order_number=str(rows[0]["number"]), created=False)
-        return None
+        body = r.json()
+        rows = body["value"] if isinstance(body, dict) else body
+        if not isinstance(rows, list):  # not an answer to the question, so not "there is none" either
+            raise ValueError("the ERP's order lookup did not return a list")
+        if not rows:
+            return None
+        number = usable_order_number(rows[0].get("number")) if isinstance(rows[0], dict) else None
+        if not number:
+            raise ErpHasOrder("The ERP has this order from an earlier send, but gave no number for it.")
+        return ErpCreateResult(order_number=number, created=False)
 
     @staticmethod
-    def _error_message(r: httpx.Response) -> str:
+    def _error(r: httpx.Response) -> tuple[str, str]:
+        """The error's code and message, each empty when the answer has none."""
         try:
-            return (r.json().get("error", {}).get("message") or r.text)[:500]
-        except (ValueError, AttributeError):
-            return r.text[:500]
+            error = r.json()["error"]
+            code, message = error.get("code"), error.get("message")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return "", ""
+        return (code.strip() if isinstance(code, str) else ""), (message.strip() if isinstance(message, str) else "")
+
+    def _error_message(self, r: httpx.Response) -> str:
+        return (self._error(r)[1] or r.text)[:500]
+
+    def _conflict(self, r: httpx.Response) -> str:
+        """What a 409 says: ``duplicate`` (this external reference exists), ``refused`` (a business reason, nothing
+        was created) or ``unknown``. A code decides when there is one, and otherwise the complete message."""
+        code, message = self._error(r)
+        value = code or message.casefold().rstrip(".")
+        if value in (self.DUPLICATE_REFERENCE_CODES if code else self.DUPLICATE_REFERENCE_MESSAGES):
+            return "duplicate"
+        return "refused" if value in (self.REFUSAL_CODES if code else self.REFUSAL_MESSAGES) else "unknown"
 
     def create_sales_order(self, request_id: str, order: ErpPurchaseOrder) -> ErpCreateResult:
         r = self._http.post("/salesOrders", json=self._map_header(request_id, order))
         if r.status_code == 409:
-            # The ERP refused a duplicate external reference: another delivery of this request_id won. Answer with it.
-            existing = self.find_order_by_request_id(request_id)
+            # Mostly a duplicate external reference: another delivery of this request_id won. Answer with its order.
+            conflict = self._conflict(r)
+            try:
+                existing = self.find_order_by_request_id(request_id)
+            except ErpHasOrder:
+                raise
+            except Exception:  # no answer, or one that cannot be read
+                if conflict != "duplicate":
+                    raise
+                existing = None
             if existing:
                 return existing
-            raise ErpRejected(self._error_message(r))
+            if conflict == "duplicate":  # booked, its number cannot be found: not a refusal, or it is booked twice
+                raise ErpHasOrder(self._error_message(r))
+            if conflict == "refused":
+                raise ErpRejected(self._error_message(r))
+            r.raise_for_status()  # a conflict this adapter does not know: the outcome is unknown
         if r.status_code in (400, 422):
             # Functional ERPs return a business reason — pass it on to the operator verbatim.
             raise ErpRejected(self._error_message(r))
         r.raise_for_status()
         body = r.json()
-        return ErpCreateResult(order_number=str(body["number"]), created=True, details=body)
+        number = usable_order_number(body.get("number"))
+        if number:
+            return ErpCreateResult(order_number=number, created=True, details=body)
+        # Accepted without a number. Ask for it; when the order is not there either, the outcome is unknown.
+        created = self.find_order_by_request_id(request_id)
+        if not created:
+            raise ValueError("the ERP accepted the order but gave no number, and the order cannot be found")
+        return ErpCreateResult(order_number=created.order_number, created=True, details=body)

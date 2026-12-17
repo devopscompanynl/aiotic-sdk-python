@@ -4,7 +4,7 @@ The official Python toolkit for integrating **AIOTIC** purchase-order processing
 software.
 
 - **Documentation:** <https://developers.aiotic.ai> — the AIOTIC Integrator Guide, with the SDK chapters, the API
-  reference and the contracts for the ERP receive endpoint and the processing webhook.
+  reference and the contract for the ERP receive endpoint.
 - **Changes:** [CHANGELOG.md](https://github.com/devopscompanynl/aiotic-sdk-python/blob/main/CHANGELOG.md).
 - **Questions and problems:** open an issue in this repository.
 
@@ -29,7 +29,7 @@ pip install "aiotic-sdk[all]"
 aiotic mock &                        # a local AIOTIC tenant on :8080 (keys: mock-integration-key / mock-sync-key)
 aiotic init                          # asks for the tenant URL and key, writes .env + service.py
 aiotic doctor                        # connectivity, keys, master data present?
-aiotic serve                         # your receive endpoint + webhooks on :9000
+aiotic serve                         # your receive endpoint on :9000
 ```
 
 Your first call from Python, with the `.env` that `aiotic init` wrote:
@@ -58,7 +58,7 @@ Next steps in the guide: [SDK overview](https://developers.aiotic.ai/sdk/overvie
 | `aiotic.erp` | `ErpPort` + templates: `FunctionalApiAdapter`, `DataApiAdapter`, `InMemoryErp` |
 | `aiotic.sync` | Master-data sync: event-driven with hash-based reconciliation, or one bulk sync per data set with a check on what it would remove |
 | `aiotic.watch` | `OrderWatcher`: polls order status and emits transitions |
-| `aiotic.webhooks` | Receivers for AIOTIC's processing webhook and your ERP's change events |
+| `aiotic.webhooks` | Receiver for your ERP's change events |
 | `aiotic.service` | `build_app()` — a complete integration service in one call |
 | `aiotic.mock` | A mock AIOTIC tenant for local development and CI |
 

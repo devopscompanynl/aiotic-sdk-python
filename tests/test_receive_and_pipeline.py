@@ -92,6 +92,10 @@ def test_blocked_customer_in_data_api() -> None:
 def _run_receive_service(receiver: ErpReceiver) -> tuple[str, uvicorn.Server]:
     app = FastAPI()
     app.include_router(create_receive_router(receiver))
+    return run_app(app)
+
+
+def run_app(app: FastAPI) -> tuple[str, uvicorn.Server]:
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
     server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
     threading.Thread(target=server.run, daemon=True).start()

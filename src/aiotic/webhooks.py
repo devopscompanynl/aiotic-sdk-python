@@ -1,25 +1,26 @@
 """Inbound webhooks handled by your integration service.
 
-1. **AIOTIC → you: processing webhook** (optional tenant feature). Fires when extraction finishes,
-   *before* review. Authenticated with a static ``X-API-KEY``. Use :class:`ProcessingWebhookReceiver`.
-
-2. **Your ERP → you: change events** that drive the sync engine. Any shape works; the helper
+1. **Your ERP → you: change events** that drive the sync engine. Any shape works; the helper
    :func:`parse_change_events` accepts a small generic JSON format so you can wire ERP webhooks,
    an outbox worker or a message queue consumer to the same code path::
 
        {"events": [
-         {"kind": "product", "op": "upsert", "item_number": "CBL-3015", "language_code": "nl", "description": "…"},
+         {"kind": "product", "op": "upsert", "item_number": "CBL-3015", "language_code": "nl", "description": "…", "unit": "ROL"},
          {"kind": "customer", "op": "delete", "number": "40112"}
        ]}
 
-3. :func:`verify_hmac_signature` is provided for the *proposed* signed event webhooks
+2. :func:`verify_hmac_signature` is provided for the *proposed* signed event webhooks
    (``X-AIOTIC-Signature``) so your endpoint is ready when they ship — it is not used by AIOTIC today.
+
+AIOTIC does not call the *processing webhook* that :class:`ProcessingWebhookReceiver` was written for. The class is
+deprecated; use :class:`aiotic.watch.OrderWatcher` to learn that an order was processed.
 """
 
 import hashlib
 import hmac
 import logging
 import time
+import warnings
 from collections.abc import Callable
 from typing import Any
 
@@ -32,7 +33,12 @@ log = logging.getLogger("aiotic.webhooks")
 
 
 class ProcessingWebhookReceiver:
+    """Deprecated: AIOTIC does not call this webhook, so the handler never runs. Use
+    :class:`aiotic.watch.OrderWatcher`, which reports the status changes it sees
+    between two polls. Removed in a later release."""
+
     def __init__(self, api_key: str, handler: Callable[[ProcessingWebhookRequest], None]):
+        warnings.warn("ProcessingWebhookReceiver is deprecated: AIOTIC does not call the processing webhook. Use aiotic.watch.OrderWatcher.", DeprecationWarning, stacklevel=2)
         if not api_key:
             raise ValueError("api_key is required")
         self.api_key = api_key
@@ -66,7 +72,7 @@ def parse_change_events(payload: dict[str, Any]) -> list[ChangeEvent]:
             out.append(ChangeEvent.customer_delete(number) if op == ChangeOp.DELETE else ChangeEvent.customer_upsert(number, **{k: v for k, v in raw.items() if k not in {"kind", "op", "number"}}))
         elif kind == ChangeKind.PRODUCT:
             item, lang = str(raw["item_number"]), str(raw.get("language_code", "nl"))
-            out.append(ChangeEvent.product_delete(item, lang) if op == ChangeOp.DELETE else ChangeEvent.product_upsert(item, lang, description=raw["description"], remark=raw.get("remark"), source_updated_at=raw.get("source_updated_at")))
+            out.append(ChangeEvent.product_delete(item, lang) if op == ChangeOp.DELETE else ChangeEvent.product_upsert(item, lang, description=raw["description"], remark=raw.get("remark"), unit=raw.get("unit"), source_updated_at=raw.get("source_updated_at")))
         else:
             cn, cin = str(raw["customer_number"]), str(raw["customer_item_number"])
             out.append(ChangeEvent.mapping_delete(cn, cin) if op == ChangeOp.DELETE else ChangeEvent.mapping_upsert(cn, cin, item_number=str(raw["item_number"]), language_code=str(raw.get("language_code", "nl")), source_updated_at=raw.get("source_updated_at")))
@@ -89,7 +95,9 @@ def verify_hmac_signature(secret: str, body: bytes, signature_header: str | None
 
 
 def create_webhook_routers(*, processing: ProcessingWebhookReceiver | None = None, on_change_events: Callable[[list[ChangeEvent]], Any] | None = None, erp_events_key: str | None = None) -> Any:
-    """FastAPI router with ``POST /aiotic/processing`` and ``POST /erp/events``. Requires the ``server`` extra.
+    """FastAPI router with ``POST /erp/events``. Requires the ``server`` extra.
+
+    ``processing`` is deprecated with :class:`ProcessingWebhookReceiver`; it mounts ``POST /aiotic/processing``.
 
     ``POST /erp/events`` writes to AIOTIC through the sync engine, so it is only mounted with a non-empty
     ``erp_events_key``; passing ``on_change_events`` without a key raises ``ValueError``.

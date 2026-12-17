@@ -92,22 +92,27 @@ def build_headers(settings: Settings, path: str, *, use_sync_key: bool | None = 
     return {"X-API-Key": key, "User-Agent": f"{settings.user_agent}/{__version__}", "Accept": "application/json"}
 
 
-def parse_error_detail(response: httpx.Response) -> Any:
+def parse_error_body(response: httpx.Response) -> tuple[Any, dict[str, Any]]:
+    """The ``detail`` of an error answer, and the whole JSON object it came in (empty when it was none)."""
     try:
         body = response.json()
     except ValueError:
-        return response.text[:500] or f"HTTP {response.status_code}"
-    return body.get("detail", body) if isinstance(body, dict) else body
+        return response.text[:500] or f"HTTP {response.status_code}", {}
+    return (body.get("detail", body), body) if isinstance(body, dict) else (body, {})
+
+
+def parse_error_detail(response: httpx.Response) -> Any:
+    return parse_error_body(response)[0]
 
 
 def raise_for_status(response: httpx.Response, path: str) -> None:
     if 200 <= response.status_code < 300:
         return
-    detail = parse_error_detail(response)
+    detail, body = parse_error_body(response)
     request_id = None
     if isinstance(detail, dict):
         request_id = detail.get("request_id")
-    raise error_for_status(response.status_code, detail, path=path, request_id=request_id)
+    raise error_for_status(response.status_code, detail, path=path, request_id=request_id, body=body)
 
 
 def should_retry(response: httpx.Response, method: str, *, idempotent: bool = True) -> bool:

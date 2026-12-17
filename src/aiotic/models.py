@@ -7,6 +7,7 @@ an older SDK.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
@@ -49,6 +50,8 @@ class OrderStatusValue(StrEnum):
     def needs_human(self) -> bool:
         return self in {OrderStatusValue.ATTENTION, OrderStatusValue.FAILED}
 
+
+_LINE_PATH = re.compile(r"items\[(\d+)\]")
 
 SENDABLE_STATUSES = frozenset({OrderStatusValue.PROCESSED, OrderStatusValue.MODIFIED, OrderStatusValue.ATTENTION})
 LANDED_STATUSES = frozenset(
@@ -110,6 +113,11 @@ class ShippingDetails(_Model):
 
 
 class OrderItem(_Model):
+    """One line as AIOTIC read it. ``article_number`` of a line that could not be resolved is ``None``, or the code as
+    it was read, which is then not one of your article numbers: see :attr:`OrderStatus.unresolved_items`.
+    ``line_id`` identifies the line; it is ``None`` on orders processed before AIOTIC set it."""
+
+    line_id: UUID | None = None
     article_number: str | None = None
     customer_item_number: str | None = None
     description: str | None = None
@@ -124,7 +132,8 @@ class OrderItem(_Model):
 class PurchaseOrder(_Model):
     """The extracted purchase order. ``order_date`` is the date printed on the document; when the document shows
     none, AIOTIC fills in the date the e-mail was received or else the date of processing (UTC). It is ``None``
-    only in the rare case that this could not be applied."""
+    only in the rare case that this could not be applied. ``order_number`` is the order's ``request_id`` when the
+    document shows no number of its own."""
 
     order_number: str
     order_date: str | None = None
@@ -141,11 +150,64 @@ class PurchaseOrder(_Model):
 
     @property
     def unresolved_items(self) -> list[OrderItem]:
-        """Lines without an article number — these put an order into ATTENTION."""
+        """Lines without an article number. A line can also hold a code that is not one of your article numbers;
+        :attr:`OrderStatus.unresolved_items` has those too."""
         return [i for i in self.items if not i.article_number]
 
 
+class NoteSource(_Model):
+    """Where the fact behind a note came from. ``kind`` is ``catalog``, ``customer_record``, ``attachment`` or
+    ``assumed``; more can be added. ``name`` is the file, for an attachment."""
+
+    kind: str
+    name: str | None = None
+
+
+class ReviewNote(_Model):
+    """One reason an order needs a person (``OrderStatus.review_notes``), or how AIOTIC worked out a value
+    (``OrderStatus.explanations``).
+
+    Decide on ``code`` and show ``message`` (English). Codes can be added, so handle an unknown one by its message.
+    ``fields`` are paths in ``result`` (``items[0].quantity``, counted from 0). Empty means that the note names no
+    place: it is about the whole order or something without a field of its own, or it was stored before notes had
+    ``fields``.
+
+    The notes of a refused send (:class:`~aiotic.errors.AioticUnitMismatchError`) count the lines of the order **as it
+    would be sent**, with the operator's changes. After a line was removed or added in the AIOTIC app, those positions
+    differ from ``result.items``.
+    """
+
+    id: str | None = None
+    code: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    message: str = ""
+    fields: list[str] = Field(default_factory=list)
+    source: NoteSource | None = None
+
+    @property
+    def line(self) -> int | None:
+        """The index (from 0) of the one line this note is about, or ``None``.
+
+        For the notes of an order that is an index in ``result.items``. For the notes of a refused send it is the
+        position in the order as it would be sent: do not use it to mark or correct a line of ``result``.
+        """
+        if not self.fields:  # stored before notes had fields: the line is in the params, counted from 1
+            number = self.params.get("line")
+            return number - 1 if type(number) is int and number >= 1 else None
+        lines = {int(m.group(1)) for path in self.fields if (m := _LINE_PATH.match(path))}
+        return lines.pop() if len(lines) == 1 else None
+
+
 class OrderStatus(_Model):
+    """An order as ``GET /order_status/{request_id}`` returns it.
+
+    ``result`` is what AIOTIC read. Changes an operator makes in the AIOTIC app are not in it, also when the status
+    is ``MODIFIED``: they are applied when the order is sent, so only your receive endpoint gets them.
+    ``review_notes`` says why the order needs a person; the notes stay through edits and sends until the order is
+    processed again. ``explanations`` asks nothing. Both are ``None`` when there are none, and on orders processed
+    by an AIOTIC version that did not record them. ``last_error`` is for diagnosis; its text is not stable.
+    """
+
     request_id: UUID
     status: OrderStatusValue
     timestamp: datetime
@@ -153,12 +215,23 @@ class OrderStatus(_Model):
     metadata: dict[str, Any] = Field(default_factory=dict)
     result: PurchaseOrder | None = None
     state: dict[str, Any] | None = None
+    review_notes: list[ReviewNote] | None = None
+    explanations: list[ReviewNote] | None = None
     erp_ref: str | None = None
     email_group_id: UUID | None = None
     order_label: str | None = None
     retry_count: int = 0
     next_retry_at: datetime | None = None
     last_error: str | None = None
+
+    @property
+    def unresolved_items(self) -> list[OrderItem]:
+        """The lines whose article is not one of yours: those without an article number, and those an
+        ``article_unknown`` review note names. Empty while there is no ``result``."""
+        if self.result is None:
+            return []
+        named = {note.line for note in self.review_notes or [] if note.code == "article_unknown"}
+        return [item for index, item in enumerate(self.result.items) if not item.article_number or index in named]
 
 
 class OrderRef(_Model):
@@ -293,7 +366,9 @@ class ErpReceiveRequest(_Model):
 
 
 class ErpReceiveResponse(_Model):
-    """Body your receive endpoint must return. A boolean ``success`` is authoritative at any HTTP status.
+    """Body your receive endpoint must return. A boolean ``success`` is authoritative at any HTTP status. With
+    ``success: false`` two statuses say more: 409 (you already have the order) and 504 (you do not know whether it
+    was created).
 
     ``retryable`` belongs to a refusal only: ``True`` tells AIOTIC that the refusal is temporary and that sending
     the same order again cannot create it twice. AIOTIC then sends it again (2 more times by default, a few
@@ -331,7 +406,7 @@ class ErpSendResponse(_Model):
 
 
 class ProcessingWebhookRequest(_Model):
-    """Body of the optional processing webhook (sent before human review)."""
+    """Body of the processing webhook. Deprecated: AIOTIC does not send it. Use :class:`aiotic.watch.OrderWatcher`."""
 
     request_id: UUID
     purchase_order: PurchaseOrder
@@ -435,8 +510,12 @@ class CustomerSearchResponse(_Model):
 
 
 class ProductUpsert(_Model):
+    """What you send when creating or updating a product. ``unit`` is the unit your ERP sells it in, spelled as your
+    ERP spells it. A write replaces the record: a ``unit`` or ``source_updated_at`` you leave out is cleared."""
+
     description: str
     remark: str | None = None
+    unit: str | None = None
     source_updated_at: AwareDatetime | None = None
 
 
@@ -448,6 +527,7 @@ class Product(_Model):
     language_code: str
     description: str | None = None
     remark: str | None = None
+    unit: str | None = None
     created_at: datetime | None = None
     source_updated_at: datetime | None = None
 

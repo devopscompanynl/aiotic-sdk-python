@@ -6,6 +6,61 @@ Dates are release dates. The full documentation is at <https://developers.aiotic
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-17
+
+### Added
+
+- **Review notes.** `OrderStatus.review_notes` says why an order needs a person and `OrderStatus.explanations` how AIOTIC
+  worked out a value: lists of `ReviewNote` (`code`, `message`, `params`, `fields`, `source`, `id`), or `None`.
+  `ReviewNote.line` is the index in `result.items` of the line a note is about, also for a note that was stored before
+  notes had `fields`. The notes of a refused send count the lines of the order as it would be sent.
+- **`OrderStatus.unresolved_items`**: the lines whose article is not one of yours. `PurchaseOrder.unresolved_items` only
+  finds lines without an article number, and a line whose code is unknown keeps the code.
+- **Codes of a refused send.** Every error has `.code` (`None` when the answer had none), and `erp.send()` tells apart
+  what you handle differently: `AioticSendUnconfirmedError` (the order may be in your ERP: look it up before you send
+  again), `AioticErpHasOrderError` (it is there already) and `AioticUnitMismatchError` (`.notes` has one note per line).
+  They are subclasses of what was raised before (`AioticServerError` for the first, `AioticErpRejectedError` for the
+  others), so existing handlers keep working. `AioticConflictError.order_status` is the order's status.
+- **The unit of a product**: `unit` on `ProductUpsert`, `ProductBulkRow` and `Product`, in `ChangeEvent.product_upsert`,
+  in `POST /erp/events` and as a column of the CLI's product files.
+- `ErpHasOrder`, for an adapter whose ERP has the order but cannot give its number, also from
+  `find_order_by_request_id`; the receiver answers status 409. `usable_order_number` turns the number an ERP gave into
+  text, or into `None` when there is none.
+- `OrderItem.line_id`. `aiotic.API_VERSION`.
+- Mock tenant: review notes, explanations, `line_id`, the codes of `/erp/send`, the statuses 409 and 504 of a receive
+  endpoint, and `unit_check`.
+
+### Changed
+
+- **`ErpReceiver` answers status 504 instead of 500 when an adapter raises an unexpected exception**, and also when
+  `find_order_by_request_id` fails. AIOTIC reads a 500 with `success: false` as a refusal, so an operator could be told that
+  nothing was booked while the ERP had the order. With a 504 the operator is told to check the ERP first. The default text
+  (`generic_error`) says so too. Raise `ErpRejected` for a refusal, as before.
+- `FunctionalApiAdapter` tells the ERP's 409s apart by their error code when the order cannot be looked up: a duplicate
+  reference (`DUPLICATE_REFERENCE_CODES`) is answered with 409, a business reason (`REFUSAL_CODES`) as a refusal, and any
+  other conflict with 504. Put your ERP's codes in these sets. Before, every such 409 was a refusal, which told the
+  operator that nothing was booked.
+- `ErpReceiver` always gives a refusal an `error` text. AIOTIC reads a `success: false` without one as an unknown outcome,
+  and the mock now does too.
+- `ChangeEvent.product_upsert` and the product commands of the CLI no longer drop `unit`. A product written without it
+  loses the unit AIOTIC held. Records without a unit keep their fingerprint, so an upgrade sends nothing again.
+- Mock tenant: the unknown line of an `attention` order holds the code `PROD-999` instead of no article number, as a real
+  tenant does. An order also lands in `ATTENTION` when the mock's products lack one of its articles, and an order without a
+  number in its file name gets its `request_id` as `order_number`.
+
+### Fixed
+
+- **An order for which the ERP gave no number is no longer reported as sent.** `FunctionalApiAdapter` turned a missing
+  number (`null`) into the text `"None"`, so the order became `SENT` with that reference, and an empty number on the
+  lookup led to a second create. The adapter now asks for the number again, and the receiver checks the number of every
+  adapter: without one it answers status 409, remembers nothing and does not create the order again.
+
+### Deprecated
+
+- `ProcessingWebhookReceiver`, `ProcessingWebhookRequest`, `AIOTIC_WEBHOOK_KEY` and the `webhook_url` / `webhook_key` of
+  the mock: AIOTIC does not call the processing webhook. Use `OrderWatcher`. `aiotic init` no longer writes the variable,
+  and the mock no longer calls the webhook.
+
 ## 0.2.0 — 2026-11-18
 
 ### Added

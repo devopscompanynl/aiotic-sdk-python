@@ -11,7 +11,7 @@ Environment variables (all prefixed ``AIOTIC_``):
 ``AIOTIC_MAX_RETRIES``  Retries for transient failures (default 3)
 ``AIOTIC_RATE_LIMIT``   Max requests per second the client will issue (default 10; 0 = unlimited)
 ``AIOTIC_ERP_RECEIVE_KEY``  The key AIOTIC sends in ``X-API-KEY`` to *your* receive endpoint
-``AIOTIC_WEBHOOK_KEY``  The key AIOTIC sends in ``X-API-KEY`` to your processing webhook
+``AIOTIC_WEBHOOK_KEY``  Deprecated: AIOTIC does not call the processing webhook this key was for
 ``AIOTIC_ERP_EVENTS_KEY``  The key *your ERP* sends in ``X-API-KEY`` to ``POST /erp/events`` (defaults to the receive key)
 ======================  ====================================================================
 """

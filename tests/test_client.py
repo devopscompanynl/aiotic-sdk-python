@@ -19,14 +19,20 @@ def test_upload_and_wait(client: AioticClient) -> None:
     assert st.status == OrderStatusValue.PROCESSED
     assert st.result and st.result.order_number == "PO-4711"
     assert st.metadata["my_ref"] == "T-1"
-    assert st.result.unresolved_items == []
+    assert st.unresolved_items == [] and st.review_notes is None and st.explanations is None
+    assert len({i.line_id for i in st.result.items}) == 2
 
 
 def test_attention_when_article_unknown(client: AioticClient) -> None:
     up = client.orders.upload([("PO-4712-attention.pdf", b"x")])
     st = client.orders.wait(up.request_id, timeout=10, initial_interval=0.1)
     assert st.status == OrderStatusValue.ATTENTION
-    assert len(st.result.unresolved_items) == 1
+    # The code AIOTIC read stays on the line, so an empty article number is not the test; the review note is.
+    assert st.result.unresolved_items == []
+    assert [i.article_number for i in st.unresolved_items] == ["PROD-999"]
+    (note,) = st.review_notes
+    assert note.code == "article_unknown" and note.line == 2 and note.fields == ["items[2].article_number"]
+    assert note.source.kind == "catalog" and "PROD-999" in note.message and note.params["line"] == 3
 
 
 def test_failed_then_retry(client: AioticClient) -> None:

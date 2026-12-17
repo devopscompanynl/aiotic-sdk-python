@@ -12,6 +12,7 @@ import re
 import threading
 import time
 import uuid
+import warnings
 from datetime import datetime, timezone
 from typing import Any
 
@@ -58,7 +59,7 @@ class MockState:
     def seed(self) -> None:
         self.customers["58931"] = {"number": "58931", "id": str(uuid.uuid4()), "name": "LUMITECH INSTALLATIES", "postal_code": "7327 AA", "city": "Apeldoorn", "address": "Ambachtsweg 12", "contact_person": "J. de Boer", "phone_number": "+31 55 123 4567", "vat_number": "NL001234567B01", "email": "info@lumitech.example", "coc_number": None, "home_page": None, "similarity": None, "source_updated_at": None}
         for item, desc in (("PROD-001", "LED Driver 48V 100W"), ("PROD-002", "LED Panel 60x60 40W"), ("CBL-3015", "Cable 3x1.5 mm² (100 m)")):
-            self.products[(item, "nl")] = {"item_number": item, "language_code": "nl", "description": desc, "remark": None, "created_at": _now(), "source_updated_at": None}
+            self.products[(item, "nl")] = {"item_number": item, "language_code": "nl", "description": desc, "remark": None, "unit": None, "created_at": _now(), "source_updated_at": None}
         self.mappings[("58931", "LT-ART-001")] = {"customer_number": "58931", "customer_item_number": "LT-ART-001", "item_number": "PROD-001", "language_code": "nl", "created_at": _now(), "source_updated_at": None}
 
 
@@ -125,6 +126,7 @@ def _product_record(item_number: str, language_code: str, body: dict[str, Any], 
         "language_code": language_code,
         "description": _text(body, "description", required=True),
         "remark": _text(body, "remark"),
+        "unit": _text(body, "unit"),
         "created_at": (existing or {}).get("created_at") or body.get("created_at") or _now(),
         "source_updated_at": _source_updated_at(body),
     }
@@ -167,7 +169,10 @@ def _sample_result(order_number: str, unknown_article: bool, filename: str) -> d
         {"article_number": "CBL-3015", "customer_item_number": None, "description": "Cable 3x1.5 mm² (100 m)", "quantity": 2, "quantity_state": "Valid", "unit": "ROL", "price": 45.0, "currency": "EUR", "line_total": 90.0},
     ]
     if unknown_article:
-        items.append({"article_number": None, "customer_item_number": "LT-ART-999", "description": "Unknown widget", "quantity": 1, "quantity_state": "Valid", "unit": "ST", "price": 9.99, "currency": "EUR", "line_total": 9.99})
+        # As AIOTIC does: a code that is not in the catalog stays on the line, and a review note names the line.
+        items.append({"article_number": "PROD-999", "customer_item_number": "LT-ART-999", "description": "Unknown widget", "quantity": 1, "quantity_state": "Valid", "unit": "ST", "price": 9.99, "currency": "EUR", "line_total": 9.99})
+    for item in items:
+        item["line_id"] = str(uuid.uuid4())
     return {
         "order_number": order_number,
         "order_date": datetime.now().date().isoformat(),
@@ -180,6 +185,46 @@ def _sample_result(order_number: str, unknown_article: bool, filename: str) -> d
         "currency": "EUR",
         "additional_information": f"Extracted from {filename}",
     }
+
+
+def _note(code: str, params: dict[str, Any], message: str, fields: list[str], source: str | None = None) -> dict[str, Any]:
+    return {"id": str(uuid.uuid4()), "code": code, "params": params, "message": message, "fields": fields, "source": {"kind": source, "name": None} if source else None}
+
+
+def _article_notes(result: dict[str, Any], articles: set[str]) -> list[dict[str, Any]]:
+    """One note per line whose article number is missing or not in the catalog."""
+    notes = []
+    for n, item in enumerate(result["items"], start=1):
+        number = item["article_number"]
+        if number not in articles:
+            message = f"Line {n}: article {number} is not in the catalog." if number else f"Line {n}: no article number."
+            notes.append(_note("article_unknown", {"line": n, "article_number": number, "description": item["description"]}, message, [f"items[{n - 1}].article_number"], "catalog"))
+    return notes
+
+
+def _same_unit(unit: str | None, expected: str) -> bool:
+    return (unit or "").strip().casefold() == expected.casefold()
+
+
+def _unit_notes(result: dict[str, Any], units: dict[str, str]) -> list[dict[str, Any]]:
+    """One note per line in another unit than its product has, or in none. Case and surrounding spaces do not count.
+    A product without a unit is not checked."""
+    notes = []
+    for n, item in enumerate(result.get("items") or [], start=1):
+        unit, expected = item.get("unit"), units.get(item.get("article_number") or "")
+        if expected and not _same_unit(unit, expected):
+            message = f"Line {n}: ordered in {unit}, but the ERP expects {expected}." if unit else f"Line {n}: no unit, but the ERP expects {expected}."
+            notes.append(_note("unit_mismatch", {"line": n, "unit": unit, "expected": expected, "description": item.get("description")}, message, [f"items[{n - 1}].unit"], "catalog"))
+    return notes
+
+
+class SendRefused(Exception):
+    """A refusal of ``POST /erp/send``: ``detail`` and ``code``, and the fields that go with the code."""
+
+    def __init__(self, http_status: int, code: str, detail: str, **extra: Any):
+        super().__init__(detail)
+        self.http_status = http_status
+        self.body = {"detail": detail, "code": code, **{k: v for k, v in extra.items() if v is not None}}
 
 
 def _erp_payload(order: dict[str, Any]) -> dict[str, Any]:
@@ -207,20 +252,39 @@ def create_mock_app(
     erp_retries: int = 2,
     erp_retry_delay: float = 1.0,
     direct_upload: bool = True,
+    unit_check: bool = False,
     state: MockState | None = None,
 ) -> FastAPI:
     """``erp_retries`` / ``erp_retry_delay``: how often and how soon a send is repeated after a refusal your endpoint
     marks ``retryable``. ``direct_upload=False`` makes the mock behave like a tenant that takes its orders through
-    its mailbox and the AIOTIC app only: both upload endpoints answer ``409``."""
+    its mailbox and the AIOTIC app only: both upload endpoints answer ``409``. ``unit_check=True`` makes it behave
+    like a tenant with the unit check: a line in another unit than its product has puts the order in ``ATTENTION``,
+    and such an order is not sent (``422``, ``UNIT_MISMATCH``). A line that passes reaches your endpoint in the
+    product's spelling. What AIOTIC sets up per tenant is not simulated: a default unit, and other spellings of a unit.
+
+    ``webhook_url`` / ``webhook_key`` are deprecated and do nothing: AIOTIC does not call the processing webhook."""
+    if webhook_url or webhook_key:
+        warnings.warn("webhook_url and webhook_key do nothing: AIOTIC does not call the processing webhook", DeprecationWarning, stacklevel=2)
     st = state or MockState()
     cfg = {
-        "erp_url": erp_url, "erp_key": erp_key, "webhook_url": webhook_url, "webhook_key": webhook_key, "speed": processing_seconds,
-        "erp_retries": erp_retries, "erp_retry_delay": erp_retry_delay, "direct_upload": direct_upload, "mail_unavailable": False,
+        "erp_url": erp_url, "erp_key": erp_key, "speed": processing_seconds,
+        "erp_retries": erp_retries, "erp_retry_delay": erp_retry_delay, "direct_upload": direct_upload, "unit_check": unit_check, "mail_unavailable": False,
     }
     bulk_lock = asyncio.Lock()  # one bulk sync at a time, of any data set
     app = FastAPI(title="Mock AIOTIC tenant", version="1.0.0", description="Local stand-in for an AIOTIC tenant. Keys: mock-integration-key / mock-sync-key.")
     app.state.mock = st
     app.state.cfg = cfg
+
+    @app.exception_handler(SendRefused)
+    async def send_refused(request: Request, exc: SendRefused) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content=exc.body)
+
+    def product_units() -> dict[str, str]:
+        """The unit of every product that has one; empty while the unit check is off."""
+        return {p["item_number"]: p["unit"].strip() for p in st.products.values() if (p["unit"] or "").strip()} if cfg["unit_check"] else {}
+
+    def unit_notes(result: dict[str, Any]) -> list[dict[str, Any]]:
+        return _unit_notes(result, product_units())
 
     # ---- auth ----------------------------------------------------------------------------
     def auth(request: Request, x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> None:
@@ -249,7 +313,7 @@ def create_mock_app(
             o["status"], o["timestamp"] = "PROCESSING", _now()
         await asyncio.sleep(max(0.05, cfg["speed"] * 2 / 3))
         m = SAMPLE_ORDER_NUMBER.search(filename)
-        order_number = (m.group(0) if m else f"PO-{rid[:8].upper()}").replace("/", "-")
+        order_number = m.group(0).replace("/", "-") if m else rid  # no number on the order: the request_id stands in
         unknown = force_attention or "attention" in filename.lower()
         fail = "fail" in filename.lower()
         with st.lock:
@@ -259,18 +323,13 @@ def create_mock_app(
             if fail:
                 o.update(status="FAILED", timestamp=_now(), last_error="Simulated extraction failure (filename contains 'fail')")
                 return
-            o["result"] = _sample_result(order_number, unknown, filename)
+            result = o["result"] = _sample_result(order_number, unknown, filename)
+            notes = _article_notes(result, {p["item_number"] for p in st.products.values()}) + unit_notes(result)
+            o["review_notes"] = notes or None
+            o["explanations"] = None if m else [_note("order_number_from_request", {}, "The order shows no number; AIOTIC used its request id.", ["order_number"], "assumed")]
             o["order_label"] = order_number
-            o["status"] = "ATTENTION" if unknown else "PROCESSED"
+            o["status"] = "ATTENTION" if notes else "PROCESSED"
             o["timestamp"] = _now()
-            payload = {"request_id": rid, "purchase_order": o["result"]}
-        if cfg["webhook_url"]:
-            try:
-                async with httpx.AsyncClient(timeout=10) as c:
-                    r = await c.post(cfg["webhook_url"], json=payload, headers={"X-API-KEY": cfg["webhook_key"] or ""})
-                    log.info("processing webhook → %s: %s", cfg["webhook_url"], r.status_code)
-            except Exception as exc:  # best effort, exactly like the real thing
-                log.warning("processing webhook failed: %s", exc)
 
     # ---- health ---------------------------------------------------------------------------
     @app.get("/healthcheck")
@@ -300,7 +359,7 @@ def create_mock_app(
             attachments[name] = {"size": len(data), "mime_type": f.content_type or "application/octet-stream"}
             blobs[name] = data
         with st.lock:
-            st.orders[rid] = {"request_id": rid, "status": "QUEUED", "timestamp": _now(), "attachments": attachments, "metadata": {"source": "api", **metadata}, "result": None, "state": None, "erp_ref": None, "email_group_id": None, "order_label": None, "retry_count": 0, "next_retry_at": None, "last_error": None}
+            st.orders[rid] = {"request_id": rid, "status": "QUEUED", "timestamp": _now(), "attachments": attachments, "metadata": {"source": "api", **metadata}, "result": None, "state": None, "erp_ref": None, "email_group_id": None, "order_label": None, "retry_count": 0, "next_retry_at": None, "last_error": None, "review_notes": None, "explanations": None}
             st.files[rid] = blobs
         asyncio.create_task(process_later(rid, next(iter(attachments)), False))
         return {"request_id": rid, "split": False}
@@ -322,7 +381,7 @@ def create_mock_app(
         rid = uuid_or_400(request_id) if request_id else str(uuid.uuid4())
         if not split:
             with st.lock:
-                st.orders[rid] = {"request_id": rid, "status": "QUEUED", "timestamp": _now(), "attachments": {name: {"size": len(data), "mime_type": "message/rfc822"}}, "metadata": {"source": "email"}, "result": None, "state": None, "erp_ref": None, "email_group_id": None, "order_label": None, "retry_count": 0, "next_retry_at": None, "last_error": None}
+                st.orders[rid] = {"request_id": rid, "status": "QUEUED", "timestamp": _now(), "attachments": {name: {"size": len(data), "mime_type": "message/rfc822"}}, "metadata": {"source": "email"}, "result": None, "state": None, "erp_ref": None, "email_group_id": None, "order_label": None, "retry_count": 0, "next_retry_at": None, "last_error": None, "review_notes": None, "explanations": None}
                 st.files[rid] = {name: data}
             asyncio.create_task(process_later(rid, name, False))
             return {"request_id": rid, "split": False}
@@ -331,7 +390,7 @@ def create_mock_app(
         for n in (1, 2):
             cid = str(uuid.uuid4())
             with st.lock:
-                st.orders[cid] = {"request_id": cid, "status": "QUEUED", "timestamp": _now(), "attachments": {name: {"size": len(data), "mime_type": "message/rfc822"}}, "metadata": {"source": "email"}, "result": None, "state": None, "erp_ref": None, "email_group_id": gid, "order_label": f"Order {n} of 2", "retry_count": 0, "next_retry_at": None, "last_error": None}
+                st.orders[cid] = {"request_id": cid, "status": "QUEUED", "timestamp": _now(), "attachments": {name: {"size": len(data), "mime_type": "message/rfc822"}}, "metadata": {"source": "email"}, "result": None, "state": None, "erp_ref": None, "email_group_id": gid, "order_label": f"Order {n} of 2", "retry_count": 0, "next_retry_at": None, "last_error": None, "review_notes": None, "explanations": None}
                 st.files[cid] = {name: data}
             children.append({"request_id": cid, "status": "QUEUED", "order_label": f"Order {n} of 2"})
             asyncio.create_task(process_later(cid, f"PO-{4710 + n}.pdf", False))
@@ -442,7 +501,7 @@ def create_mock_app(
         new_id = str(uuid.uuid4())
         with st.lock:
             o["status"], o["timestamp"] = "REPROCESSED", _now()
-            st.orders[new_id] = {**o, "request_id": new_id, "status": "QUEUED", "result": None, "erp_ref": None, "last_error": None, "timestamp": _now()}
+            st.orders[new_id] = {**o, "request_id": new_id, "status": "QUEUED", "result": None, "erp_ref": None, "last_error": None, "review_notes": None, "explanations": None, "timestamp": _now()}
             st.files[new_id] = st.files.get(rid, {})
         name = next(iter(o["attachments"]), "retry.pdf").replace("fail", "ok")
         asyncio.create_task(process_later(new_id, name, False))
@@ -451,18 +510,27 @@ def create_mock_app(
     # ---- ERP send -------------------------------------------------------------------------
     @app.post("/erp/send/{request_id}", dependencies=[Depends(auth)])
     async def erp_send(request_id: str) -> dict[str, Any]:
-        rid = uuid_or_400(request_id)
+        try:
+            rid = uuid_or_400(request_id)
+        except HTTPException as exc:
+            raise SendRefused(400, "INVALID_REQUEST_ID", exc.detail)
         if not cfg["erp_url"]:
-            raise HTTPException(503, "ERP integration is not configured. Please set ERP_API_URL and ERP_API_KEY environment variables.")
+            raise SendRefused(503, "ERP_NOT_CONFIGURED", "ERP integration is not configured")
         with st.lock:
             o = st.orders.get(rid)
             if not o:
-                raise HTTPException(404, f"Order {rid} not found")
+                raise SendRefused(404, "ORDER_NOT_FOUND", f"Order {rid} not found")
             if o["status"] not in SENDABLE:
-                raise HTTPException(409, f"Order {rid} cannot be sent to ERP. Current status: {o['status']}. Must be one of: ATTENTION, MODIFIED, PROCESSED")
+                code = {"SENT": "ORDER_ALREADY_SENT", "SENDING": "ORDER_BEING_SENT"}.get(o["status"], "ORDER_NOT_SENDABLE")
+                raise SendRefused(409, code, f"Order {rid} cannot be sent to ERP. Current status: {o['status']}. Must be one of: ATTENTION, MODIFIED, PROCESSED", status=o["status"])
+            mismatches = unit_notes(o["result"] or {})
+            if mismatches:
+                raise SendRefused(422, "UNIT_MISMATCH", " ".join(n["message"] for n in mismatches), notes=mismatches)
             previous = o["status"]
             o["status"], o["timestamp"] = "SENDING", _now()
-            payload = _erp_payload(o)
+            payload, units = _erp_payload(o), product_units()
+            for item in payload["purchase_order"]["items"]:  # in the ERP's spelling; `result` keeps what was read
+                item["unit"] = units.get(item["article_number"] or "", item["unit"])
         try:
             attempts = 1 + max(0, int(cfg["erp_retries"]))
             for attempt in range(1, attempts + 1):
@@ -471,26 +539,31 @@ def create_mock_app(
                 try:
                     body = r.json()
                 except ValueError:  # an HTML error page or an empty body: a failed send at any status
-                    raise HTTPException(500, f"ERP server error for request {rid}")
+                    raise SendRefused(500, "SEND_UNCONFIRMED", f"ERP server error for request {rid}")
                 success = body.get("success") if isinstance(body, dict) else None
                 if success is False:
                     # A refusal the endpoint marks retryable is sent again, with the same request_id.
                     if body.get("retryable") is True and attempt < attempts:
                         await asyncio.sleep(float(cfg["erp_retry_delay"]))
                         continue
-                    raise HTTPException(422, f"ERP error: {body.get('error', 'unknown error')}")
+                    error = str(body["error"]) if "error" in body else ""
+                    # 504: the endpoint does not know whether the order was created. Without a text there is no
+                    # refusal to show, so the outcome is unknown too, whatever the status.
+                    if r.status_code == 504 or not error:
+                        raise SendRefused(500, "SEND_UNCONFIRMED", f"ERP server error for request {rid}" + (f": {error}" if error else ""))
+                    raise SendRefused(422, "ERP_HAS_ORDER" if r.status_code == 409 else "ERP_REFUSED", f"ERP error: {error}", erp_error=error)
                 # Without a boolean success the status decides: only a 2xx counts as accepted.
                 if success is not True and not 200 <= r.status_code < 300:
-                    raise HTTPException(500, f"ERP server error for request {rid}")
+                    raise SendRefused(500, "SEND_UNCONFIRMED", f"ERP server error for request {rid}")
                 break
-        except HTTPException:
+        except SendRefused:
             with st.lock:
                 o["status"], o["timestamp"] = previous, _now()
             raise
         except Exception as exc:
             with st.lock:
                 o["status"], o["timestamp"] = previous, _now()
-            raise HTTPException(500, f"Unexpected error: {exc}")
+            raise SendRefused(500, "SEND_UNCONFIRMED", f"Unexpected error: {exc}")
         with st.lock:
             o["status"], o["erp_ref"], o["timestamp"] = "SENT", (body.get("order_number") if isinstance(body, dict) else None), _now()
         return {"success": True, "request_id": rid, "data": body}
@@ -519,7 +592,7 @@ def create_mock_app(
             raise HTTPException(409, "Email is already overridden")
         r["rejection_status"], r["original_email_type"], r["email_type"] = "overridden", r["email_type"], "purchase_order"
         with st.lock:
-            st.orders[rid] = {"request_id": rid, "status": "QUEUED", "timestamp": _now(), "attachments": {}, "metadata": {"source": "email", "reprocessed": True}, "result": None, "state": None, "erp_ref": None, "email_group_id": None, "order_label": None, "retry_count": 0, "next_retry_at": None, "last_error": None}
+            st.orders[rid] = {"request_id": rid, "status": "QUEUED", "timestamp": _now(), "attachments": {}, "metadata": {"source": "email", "reprocessed": True}, "result": None, "state": None, "erp_ref": None, "email_group_id": None, "order_label": None, "retry_count": 0, "next_retry_at": None, "last_error": None, "review_notes": None, "explanations": None}
         asyncio.create_task(process_later(rid, "PO-9001.pdf", False))
         return {"request_id": rid, "status": "reprocessing"}
 
@@ -693,7 +766,7 @@ def create_mock_app(
                 result = {"received": len(rows), "inserted": 0, "updated": 0, "unchanged": 0}
                 for key, rec in new.items():
                     old = st.products.get(key)
-                    result["inserted" if old is None else "updated" if (old["description"], old["remark"]) != (rec["description"], rec["remark"]) else "unchanged"] += 1
+                    result["inserted" if old is None else "updated" if any(old[f] != rec[f] for f in ("description", "remark", "unit")) else "unchanged"] += 1
                 removed = set(st.products) - set(new)
                 st.products.clear()
                 st.products.update(new)
@@ -815,8 +888,8 @@ def create_mock_app(
     # ---- mock-only helpers (not part of the real API) -------------------------------------
     @app.post("/_mock/config")
     def mock_config(body: dict[str, Any]) -> dict[str, Any]:
-        """Change the mock at runtime: ``erp_url``, ``erp_key``, ``webhook_url``, ``webhook_key``, ``erp_retries``,
-        ``erp_retry_delay``, ``direct_upload`` (false: uploads answer 409) and ``mail_unavailable`` (true: the
+        """Change the mock at runtime: ``erp_url``, ``erp_key``, ``erp_retries``, ``erp_retry_delay``,
+        ``direct_upload`` (false: uploads answer 409), ``unit_check`` (true: compare order units) and ``mail_unavailable`` (true: the
         e-mail of an order cannot be read, as when the tenant's mail intake is unreachable)."""
         cfg.update({k: v for k, v in body.items() if k in cfg})
         return cfg

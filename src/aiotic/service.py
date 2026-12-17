@@ -5,7 +5,6 @@
 
 Endpoints:
   POST /aiotic/orders       ERP receive endpoint (AIOTIC → you); needs AIOTIC_ERP_RECEIVE_KEY, the app refuses to start without it
-  POST /aiotic/processing   processing webhook   (AIOTIC → you), when AIOTIC_WEBHOOK_KEY is set
   POST /erp/events          change events        (your ERP → you) → sync engine, only when a ``sync_engine`` is passed;
                             protected by AIOTIC_ERP_EVENTS_KEY (falls back to the receive key)
   GET  /healthz
@@ -77,7 +76,7 @@ def build_app(
     app.include_router(create_receive_router(receiver, path=receive_path))
 
     processing = None
-    if s.webhook_key:
+    if s.webhook_key:  # deprecated: AIOTIC does not call the processing webhook; the receiver warns
         processing = ProcessingWebhookReceiver(s.webhook_key, lambda req: log.info("processing webhook: %s %s", req.request_id, req.purchase_order.order_number))
 
     on_change_events = None

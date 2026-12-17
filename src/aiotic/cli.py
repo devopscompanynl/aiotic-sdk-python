@@ -5,7 +5,7 @@
   aiotic orders list|get|watch|send
   aiotic sync customers|products|mappings --from file.csv   (upsert only what changed)
   aiotic sync reconcile --customers a.csv --products b.csv --mappings c.csv
-  aiotic serve                run the integration service (receive endpoint + webhooks)
+  aiotic serve                run the integration service (receive endpoint + ERP events)
   aiotic mock                 run a local mock AIOTIC tenant on :8080
 """
 
@@ -55,8 +55,6 @@ AIOTIC_API_KEY={api_key}
 AIOTIC_SYNC_API_KEY=
 # The key AIOTIC sends in X-API-KEY when calling YOUR receive endpoint (give this value to AIOTIC)
 AIOTIC_ERP_RECEIVE_KEY={receive_key}
-# The key AIOTIC sends to your processing webhook (optional feature)
-AIOTIC_WEBHOOK_KEY=
 # The key YOUR ERP sends when it posts change events to /erp/events (optional; defaults to the receive key)
 AIOTIC_ERP_EVENTS_KEY=
 AIOTIC_RATE_LIMIT=10
@@ -342,7 +340,7 @@ def _events(kind: str, rows: list[dict[str, Any]]) -> list[Any]:
                 number = _key(r, "number" if not _blank(r.get("number")) or "customer_number" not in r else "customer_number", kind, position)
                 out.append(ChangeEvent.customer_upsert(number, **{k: v for k, v in r.items() if k in {"name", "postal_code", "city", "address", "contact_person", "phone_number", "vat_number", "email", "coc_number", "home_page", "source_updated_at"}}))
             elif kind == "products":
-                out.append(ChangeEvent.product_upsert(str(r["item_number"]), str(r.get("language_code") or "nl"), description=r.get("description") or "", remark=r.get("remark"), source_updated_at=r.get("source_updated_at")))
+                out.append(ChangeEvent.product_upsert(str(r["item_number"]), str(r.get("language_code") or "nl"), description=r.get("description") or "", remark=r.get("remark"), unit=r.get("unit"), source_updated_at=r.get("source_updated_at")))
             else:
                 out.append(ChangeEvent.mapping_upsert(str(r["customer_number"]), str(r["customer_item_number"]), item_number=str(r["item_number"]), language_code=str(r.get("language_code") or "nl"), source_updated_at=r.get("source_updated_at")))
         except ValidationError as exc:
@@ -457,7 +455,7 @@ def sync_bootstrap(state: str = "aiotic-sync-state.db") -> None:
 
 @app.command()
 def serve(host: str = "0.0.0.0", port: int = 9000, reload: bool = False) -> None:
-    """Run the integration service (receive endpoint + webhooks) from service.py or the built-in default."""
+    """Run the integration service (receive endpoint + ERP events) from service.py or the built-in default."""
     import uvicorn
 
     target = "service:app" if Path("service.py").exists() else "aiotic.service:build_app"

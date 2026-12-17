@@ -13,7 +13,7 @@ Quick start::
     print(order.status, order.result.order_number if order.result else None)
 """
 
-from ._version import __version__
+from ._version import API_VERSION, __version__
 from .client import AioticClient
 from .aio import AsyncAioticClient
 from .config import Settings
@@ -21,19 +21,23 @@ from .errors import (
     AioticAuthError,
     AioticConflictError,
     AioticError,
+    AioticErpHasOrderError,
     AioticErpRejectedError,
     AioticIdentifierError,
     AioticNotFoundError,
     AioticOutcomeUnknownError,
+    AioticSendUnconfirmedError,
     AioticServerError,
     AioticTransportError,
     AioticUnavailableError,
+    AioticUnitMismatchError,
     AioticValidationError,
 )
 from . import models
 
 __all__ = [
     "__version__",
+    "API_VERSION",
     "AioticClient",
     "AsyncAioticClient",
     "Settings",
@@ -43,8 +47,11 @@ __all__ = [
     "AioticConflictError",
     "AioticValidationError",
     "AioticErpRejectedError",
+    "AioticErpHasOrderError",
+    "AioticUnitMismatchError",
     "AioticIdentifierError",
     "AioticOutcomeUnknownError",
+    "AioticSendUnconfirmedError",
     "AioticServerError",
     "AioticTransportError",
     "AioticUnavailableError",

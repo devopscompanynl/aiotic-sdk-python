@@ -18,7 +18,7 @@ import uvicorn
 from pydantic import ValidationError
 
 from aiotic import AioticClient, AioticConflictError, AioticErpRejectedError, AioticNotFoundError, AioticServerError, AioticValidationError, AsyncAioticClient
-from aiotic.erp import ErpCreateResult, ErpRejected, ErpTemporaryRefusal
+from aiotic.erp import ErpCreateResult, ErpHasOrder, ErpRejected, ErpTemporaryRefusal
 from aiotic.mock import create_mock_app
 from aiotic.models import Customer, CustomerUpsert, ErpReceiveResponse, OrderStatusValue, PurchaseOrder
 from aiotic.receive import ErpReceiver
@@ -400,7 +400,10 @@ def test_only_a_temporary_refusal_tells_aiotic_to_send_again() -> None:
     business = ErpReceiver(_RefusingErp(ErpRejected("Customer is blocked")), api_key="k").handle(_delivery(), api_key_header="k")
     assert business.response.model_dump(exclude_none=True) == {"success": False, "error": "Customer is blocked"}
     outage = ErpReceiver(_RefusingErp(RuntimeError("connection reset")), api_key="k").handle(_delivery(), api_key_header="k")
-    assert outage.http_status == 500 and outage.response.retryable is None  # unknown whether anything was created
+    assert outage.http_status == 504 and outage.response.retryable is None  # unknown whether anything was created
+    booked = ErpReceiver(_RefusingErp(ErpHasOrder("Already booked")), api_key="k").handle(_delivery(), api_key_header="k")
+    assert booked.http_status == 409 and booked.response.model_dump(exclude_none=True) == {"success": False, "error": "Already booked"}
+    assert (temporary.http_status, business.http_status) == (200, 200)
 
 
 def test_response_helpers_and_an_order_without_a_date() -> None:

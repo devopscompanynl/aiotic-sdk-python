@@ -203,7 +203,7 @@ def test_an_accepted_create_whose_response_was_lost_is_recovered_on_retry() -> N
     receiver = ErpReceiver(erp.adapter(), api_key="k", store=InMemoryStore())
     body = _body()
     lost = receiver.handle(body, api_key_header="k")
-    assert lost.response.success is False and lost.http_status == 500  # AIOTIC rolls back and the operator retries
+    assert lost.response.success is False and lost.http_status == 504  # AIOTIC rolls back and the operator checks the ERP
     retry = receiver.handle(body, api_key_header="k")
     assert retry.response.success and retry.response.order_number == "SO-1" and retry.result.created is False
     assert len(erp.booked) == 1

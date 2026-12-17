@@ -68,8 +68,9 @@ class ChangeEvent:
         return cls(ChangeKind.CUSTOMER, ChangeOp.DELETE, (number,))
 
     @classmethod
-    def product_upsert(cls, item_number: str, language_code: str, *, description: str, remark: str | None = None, source_updated_at: datetime | str | None = None) -> "ChangeEvent":
-        return cls(ChangeKind.PRODUCT, ChangeOp.UPSERT, (item_number, language_code), _upsert_data(ProductUpsert(description=description, remark=remark, source_updated_at=source_updated_at)))
+    def product_upsert(cls, item_number: str, language_code: str, *, description: str, remark: str | None = None, unit: str | None = None, source_updated_at: datetime | str | None = None) -> "ChangeEvent":
+        """``unit`` is the unit your ERP sells the product in. Leaving it out clears the one AIOTIC holds."""
+        return cls(ChangeKind.PRODUCT, ChangeOp.UPSERT, (item_number, language_code), _upsert_data(ProductUpsert(description=description, remark=remark, unit=unit, source_updated_at=source_updated_at)))
 
     @classmethod
     def product_delete(cls, item_number: str, language_code: str) -> "ChangeEvent":
@@ -456,7 +457,7 @@ class SyncEngine:
             if p.description is None:
                 skipped += 1
                 continue
-            ev = ChangeEvent.product_upsert(p.item_number, p.language_code, description=p.description, remark=p.remark, source_updated_at=p.source_updated_at)
+            ev = ChangeEvent.product_upsert(p.item_number, p.language_code, description=p.description, remark=p.remark, unit=p.unit, source_updated_at=p.source_updated_at)
             self.state.set(ev.state_key, ev.fingerprint)
             n += 1
         for cp in self.client.customer_products.iter_all():

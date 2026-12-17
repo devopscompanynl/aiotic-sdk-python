@@ -70,7 +70,7 @@ class SqliteWatchState:
 
 
 class OrderWatcher:
-    """Polls ``GET /order_status/list`` (newest first) and calls ``on_transition`` for every status change.
+    """Polls ``GET /order_status/list`` (newest first) and calls ``on_transition`` for every change it sees.
 
     ``pages`` limits how deep each poll looks (orders older than that are assumed settled).
     ``only`` restricts callbacks to certain target statuses.

@@ -7,6 +7,10 @@ Contract (see the guide → *Receiving orders*):
 * Reply with JSON ``{"success": true, "order_number": "..."}`` or ``{"success": false, "error": "..."}``.
   A boolean ``success`` is authoritative at any HTTP status. Without one, AIOTIC accepts only a 2xx answer;
   a body that is not JSON is a failed send at any status.
+* With ``success: false`` two statuses say more. 409: you already have this order from an earlier send. 504: you do
+  not know whether the order was created, and the operator is told to check your ERP before sending again.
+* A ``success: false`` needs an ``error`` text. Without one AIOTIC has no refusal to show and treats the outcome as
+  unknown, at any status.
 * ``{"success": false, "error": "...", "retryable": true}`` makes AIOTIC send the same order again, 2 more
   times by default. Only say so when a repeat cannot create the order twice.
 * ``request_id`` is the same on every send of an order → be idempotent.
@@ -25,7 +29,7 @@ from typing import Any, Protocol
 
 from pydantic import ValidationError
 
-from .erp.ports import ErpCreateResult, ErpPort, ErpRejected
+from .erp.ports import ErpCreateResult, ErpHasOrder, ErpPort, ErpRejected, usable_order_number
 from .models import ErpReceiveRequest, ErpReceiveResponse
 from .pipeline import Pipeline, Verdict
 
@@ -108,9 +112,9 @@ class ErpReceiver:
     """Framework-agnostic handler for the receive endpoint.
 
     ``handle()`` never raises for business problems; it returns a :class:`ReceiveOutcome` whose
-    ``response`` is exactly what to send back to AIOTIC. Unexpected exceptions are converted to
-    ``success: false`` with a generic message (the details go to your logs) so AIOTIC rolls back
-    cleanly instead of timing out.
+    ``response`` and ``http_status`` are exactly what to send back to AIOTIC. An unexpected exception from the
+    adapter leaves open whether the order was created. It is answered with ``success: false``, a generic message (the
+    details go to your logs) and status 504, so that AIOTIC tells the operator to check the ERP before sending again.
 
     **Idempotency, and who guarantees what.** Deliveries with the same ``request_id`` are serialised
     by one receiver instance: the second waits for the first and then answers with the stored result, so
@@ -131,7 +135,7 @@ class ErpReceiver:
         store: IdempotencyStore | None = None,
         on_accepted: Callable[[ErpReceiveRequest, ErpCreateResult, Verdict | None], None] | None = None,
         on_rejected: Callable[[ErpReceiveRequest, ErpReceiveResponse, Verdict | None], None] | None = None,
-        generic_error: str = "Order could not be booked in the ERP right now. Please try again or contact IT.",
+        generic_error: str = "The ERP did not confirm the order. Check whether it exists before sending it again.",
     ):
         if not api_key:
             raise ValueError("api_key is required — it is the value AIOTIC sends in X-API-KEY")
@@ -181,9 +185,30 @@ class ErpReceiver:
         finally:
             self._leave(rid, entry)
 
+    def _unknown(self, verdict: Verdict | None = None) -> ReceiveOutcome:
+        """The answer when nobody can say whether the ERP has the order: AIOTIC reads a 504 as exactly that."""
+        return ReceiveOutcome(ErpReceiveResponse.rejected(self.generic_error), verdict, None, http_status=504)
+
+    def _refused(self, req: ErpReceiveRequest, exc: ErpRejected, verdict: Verdict | None = None) -> ReceiveOutcome:
+        """The answer to a refusal of the ERP. It always has a text: AIOTIC reads a refusal without one as unknown."""
+        resp = ErpReceiveResponse.rejected(str(exc).strip() or "The ERP refused the order without giving a reason.", retryable=getattr(exc, "retryable", False))
+        if self.on_rejected:
+            self.on_rejected(req, resp, verdict)
+        return ReceiveOutcome(resp, verdict, None, http_status=409 if isinstance(exc, ErpHasOrder) else 200)
+
     def _process(self, req: ErpReceiveRequest, rid: str) -> ReceiveOutcome:
         # 1. Idempotency — same request id → same answer, no second booking.
-        existing = self.store.get(rid) or (lambda r: r.order_number if r else None)(self.erp.find_order_by_request_id(rid))
+        try:
+            existing = self.store.get(rid)
+            if not existing and (found := self.erp.find_order_by_request_id(rid)):
+                existing = usable_order_number(found.order_number)
+                if not existing:  # it is there, so creating it again is the one thing not to do
+                    raise ErpHasOrder("The ERP has this order from an earlier send, but gave no number for it.")
+        except ErpHasOrder as exc:
+            return self._refused(req, exc)
+        except Exception:  # an earlier delivery may have created the order, and nobody can tell now
+            log.exception("receive: ERP lookup failed for %s", rid)
+            return self._unknown()
         if existing:
             log.info("receive: %s already booked as %s (replay)", rid, existing)
             return ReceiveOutcome(ErpReceiveResponse.accepted(existing), None, ErpCreateResult(existing, created=False))
@@ -203,14 +228,15 @@ class ErpReceiver:
         # 3. Create in the ERP.
         try:
             result = self.erp.create_sales_order(rid, order)
+            number = usable_order_number(result.order_number)
+            if not number:  # booked: success without a reference would mark the order as sent under nothing
+                raise ErpHasOrder("The ERP booked this order, but gave no number for it.")
+            result.order_number = number
         except ErpRejected as exc:
-            resp = ErpReceiveResponse.rejected(str(exc), retryable=getattr(exc, "retryable", False))
-            if self.on_rejected:
-                self.on_rejected(req, resp, verdict)
-            return ReceiveOutcome(resp, verdict, None)
+            return self._refused(req, exc, verdict)
         except Exception:
             log.exception("receive: ERP create failed for %s", rid)
-            return ReceiveOutcome(ErpReceiveResponse.rejected(self.generic_error), verdict, None, http_status=500)
+            return self._unknown(verdict)
 
         self.store.put(rid, result.order_number)
         self.store.remember(f"{order.customer.customer_id or '?'}::{order.order_number.upper()}", result.order_number)
